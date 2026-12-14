@@ -89,7 +89,7 @@ const ctaCopy: Record<Locale, CtaCopy> = {
       contact: 'Оставьте телефон, Telegram или почту',
       consent: 'Без согласия отправить заявку нельзя',
       rate: 'Слишком много заявок подряд. Попробуйте через 10 минут или напишите мне напрямую:',
-      generic: 'Не получилось отправить. Проверьте связь и попробуйте ещё раз или напишите мне напрямую:',
+      generic: 'Подтверждение не пришло. Повторите отправку без изменения текста или напишите мне напрямую.',
     },
     fallback: 'Telegram',
   },
@@ -132,7 +132,7 @@ const ctaCopy: Record<Locale, CtaCopy> = {
       contact: 'Leave a phone, Telegram or email',
       consent: 'The request cannot be sent without consent',
       rate: 'Too many requests in a row. Try again in 10 minutes or message me directly:',
-      generic: 'Could not send. Check your connection and try again, or message me directly:',
+      generic: 'No confirmation received. Retry without changing the text or message me directly.',
     },
     fallback: 'Telegram',
   },
@@ -173,11 +173,13 @@ export function CtaSection() {
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState('');
   const successRef = useRef<HTMLDivElement>(null);
+  const sending = useRef(false);
+  const lastRequest = useRef<{ payload: string; id: string } | null>(null);
 
   useEffect(() => {
     const onChoose = (event: Event) => {
       const id = (event as CustomEvent<string>).detail;
-      if (packageNames[locale][id]) setPkg(id);
+      if (!sending.current && packageNames[locale][id]) setPkg(id);
     };
     window.addEventListener(PACKAGE_EVENT, onChoose);
     return () => window.removeEventListener(PACKAGE_EVENT, onChoose);
@@ -198,7 +200,7 @@ export function CtaSection() {
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (status === 'sending') return;
+    if (sending.current || status === 'success') return;
 
     const errors: FieldErrors = {};
     if (form.name.trim().length < 2) errors.name = copy.errors.name;
@@ -214,23 +216,28 @@ export function CtaSection() {
       return;
     }
 
+    sending.current = true;
     setStatus('sending');
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
     try {
+      const values = {
+        ...form, pkg: pkg ? packageNames.ru[pkg] : '', consent: true, ef_hp: trap, locale,
+      };
+      const payload = JSON.stringify(values);
+      if (lastRequest.current?.payload !== payload) {
+        lastRequest.current = { payload, id: crypto.randomUUID() };
+      }
       const response = await fetch(LEAD_ENDPOINT, {
         method: 'POST',
+        redirect: 'error',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: form.name,
-          contact: form.contact,
-          message: form.message,
-          pkg: pkg ? packageNames.ru[pkg] : '',
-          consent: true,
-          ef_hp: trap,
-          locale,
-        }),
+        body: JSON.stringify({ ...values, requestId: lastRequest.current.id }),
       });
-      if (response.ok) {
-        reachGoal('lead_sent');
+      if (response.ok && (await response.json())?.ok === true) {
+        lastRequest.current = null;
+        try { reachGoal('lead_sent'); } catch { /* Сбой счётчика не отменяет сохранение заявки. */ }
         setStatus('success');
         setForm(emptyForm);
         setPkg('');
@@ -242,6 +249,9 @@ export function CtaSection() {
     } catch {
       setFormError(copy.errors.generic);
       setStatus('error');
+    } finally {
+      window.clearTimeout(timeout);
+      sending.current = false;
     }
   };
 
@@ -347,6 +357,7 @@ export function CtaSection() {
                       </span>
                       <button
                         type="button"
+                        disabled={status === 'sending'}
                         onClick={() => {
                           setPkg('');
                           focusName();
@@ -369,6 +380,7 @@ export function CtaSection() {
                       id={`cta-${key}`}
                       name={key}
                       value={form[key]}
+                      disabled={status === 'sending'}
                       onChange={(event) => handleChange(key, event.target.value)}
                       placeholder={copy.fields[key].placeholder}
                       autoComplete={key === 'name' ? 'name' : undefined}
@@ -395,6 +407,7 @@ export function CtaSection() {
                     id="cta-message"
                     name="message"
                     value={form.message}
+                    disabled={status === 'sending'}
                     onChange={(event) => handleChange('message', event.target.value)}
                     rows={3}
                     maxLength={1500}
@@ -425,6 +438,7 @@ export function CtaSection() {
                       id="cta-consent"
                       type="checkbox"
                       checked={consent}
+                      disabled={status === 'sending'}
                       onChange={(event) => {
                         setConsent(event.target.checked);
                         if (fieldErrors.consent) setFieldErrors((current) => ({ ...current, consent: undefined }));

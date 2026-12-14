@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { mkdtemp, readFile, rmdir, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createApp, createRateLimiter, formatLead, rateKey, validateLead } from '../server/lead-api/server.mjs';
 
 const valid = { name: 'Анна', contact: '+7 900 000-00-00', message: 'Нужен сайт', pkg: 'Сайт с заявками', consent: true };
 
-async function withApp(deps, run) {
+async function withApp(deps, run, dataFile = 'unused') {
   const stored = [];
   const sent = [];
   const pending = [];
   const app = createApp(
-    { allowedOrigins: ['https://eclipse-forge.ru'], dataFile: 'unused', botToken: 't', chatId: 'c', proxy: '' },
+    { allowedOrigins: ['https://eclipse-forge.ru'], dataFile, botToken: 't', chatId: 'c', proxy: '' },
     {
       store: async (record) => stored.push(record),
       sendTelegram: async (_config, text) => {
@@ -181,6 +185,77 @@ test('a Telegram failure does not lose the lead, a storage failure is reported',
       assert.equal(sent.length, 0);
     },
   );
+});
+
+test('one submission stores and notifies once across parallel retries and lost responses', async () => {
+  const body = { ...valid, requestId: randomUUID() };
+  const writes = [];
+  await withApp({ store: async record => {
+    writes.push(record);
+    await new Promise(resolve => setTimeout(resolve, 40));
+  } }, async ({ post, sent }) => {
+    const responses = await Promise.all([post(body), post(body)]);
+    for (const response of responses) assert.equal(response.status, 200);
+    assert.equal((await post(body)).status, 200);
+    assert.equal((await post({ ...body, message: 'другая заявка' })).status, 409);
+    assert.equal(writes.length, 1);
+    assert.equal(sent.length, 1);
+    assert.equal((await post({ ...body, requestId: randomUUID() })).status, 200);
+    assert.equal(writes.length, 2);
+  });
+});
+
+test('restart reuses the saved lead without a second file or notification', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'eclipse-lead-check-'));
+  const dataFile = join(dir, 'test.jsonl');
+  t.after(async () => { await unlink(dataFile); await rmdir(dir); });
+  const body = { ...valid, requestId: randomUUID() };
+  for (const expected of [1, 0]) {
+    await withApp({ store: undefined }, async ({ post, sent }) => {
+      assert.equal((await post(body)).status, 200);
+      assert.equal(sent.length, expected);
+    }, dataFile);
+  }
+  const lines = (await readFile(dataFile, 'utf8')).trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.equal(JSON.parse(lines[0]).requestId, body.requestId);
+});
+
+test('a failed write is retriable and a malformed request id cannot disable duplicate protection', async () => {
+  const body = { ...valid, requestId: randomUUID() };
+  let calls = 0;
+  await withApp({ store: async () => { if (++calls === 1) throw new Error('test'); } }, async ({ post, sent }) => {
+    assert.equal((await post({ ...body, requestId: 'invalid' })).status, 422);
+    assert.equal((await post(body)).status, 500);
+    assert.equal((await post(body)).status, 200);
+    assert.equal(calls, 2);
+    assert.equal(sent.length, 1);
+  });
+});
+
+test('uncertain Telegram outcome does not replay a possibly sent message', async () => {
+  let attempts = 0;
+  await withApp({ sendTelegram: async () => { attempts++; return { ok: false, reason: 'unconfirmed' }; } },
+    async ({ post, stored }) => {
+      assert.equal((await post({ ...valid, requestId: randomUUID() })).status, 200);
+      assert.equal(stored.length, 1);
+      assert.equal(attempts, 1);
+    });
+});
+
+test('retry window expires, old clients remain compatible, and a distinct id is independent', async () => {
+  const keyed = { ...valid, requestId: randomUUID() };
+  let now = Date.now();
+  await withApp({ now: () => now }, async ({ post, stored, sent }) => {
+    await post(keyed);
+    await post(keyed);
+    assert.equal(stored.length, 1);
+    now += 86_400_001;
+    await post(keyed);
+    await post(valid);
+    assert.equal(stored.length, 3);
+    assert.equal(sent.length, 3);
+  });
 });
 
 test('requests over the per-address limit are refused', async () => {
