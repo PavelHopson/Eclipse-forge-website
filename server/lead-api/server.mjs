@@ -3,6 +3,9 @@
 // Заявка сначала пишется в файл, затем уходит в Telegram: если Telegram недоступен, заявка не теряется.
 import { createServer } from 'node:http';
 import { appendFile, mkdir } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import { connect as netConnect } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import path from 'node:path';
@@ -12,6 +15,8 @@ const LIMITS = { name: 80, contact: 120, message: 1500, pkg: 80, body: 8 * 1024 
 const RATE = { windowMs: 10 * 60 * 1000, max: 5, maxKeys: 5000 };
 const GLOBAL_RATE = { windowMs: 60 * 60 * 1000, max: 60 };
 const TELEGRAM_RETRY_DELAYS_MS = [0, 5000, 30000];
+const RETRY_WINDOW = 24 * 60 * 60 * 1000;
+const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 // Поле-ловушка: в форме скрыто от людей. Имя нейтральное, чтобы автозаполнение его не трогало.
 export const HONEYPOT_FIELD = 'ef_hp';
 
@@ -58,7 +63,35 @@ export function validateLead(input) {
   if (lead.name.length < 2) return { error: 'name', spam };
   if (lead.contact.length < 5) return { error: 'contact', spam };
   if (input.consent !== true) return { error: 'consent', spam };
+  if (input.requestId !== undefined && (typeof input.requestId !== 'string' || !REQUEST_ID.test(input.requestId))) {
+    return { error: 'request_id' };
+  }
   return { lead, spam };
+}
+
+function fingerprint({ name, contact, message, pkg, locale, spam }) {
+  return createHash('sha256').update(JSON.stringify([name, contact, message, pkg, locale, !!spam])).digest('hex');
+}
+
+// Один процесс сервиса. Квитанцией служит сама строка заявки, без второй записи с контактами.
+async function loadRecent(file, since) {
+  const recent = new Map();
+  const input = createReadStream(file, { encoding: 'utf8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      const record = JSON.parse(line);
+      const time = Date.parse(record.receivedAt);
+      if (record.requestId && time > since) recent.set(record.requestId, { time, hash: fingerprint(record) });
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+  return recent;
 }
 
 export function formatLead(lead, meta) {
@@ -167,12 +200,14 @@ export function sendTelegram(config, text, timeoutMs = 10000) {
   return new Promise((resolve) => {
     let socket;
     let settled = false;
+    let submitted = false;
     const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
       socket?.destroy();
-      resolve(result);
+      resolve(submitted && !result.ok && !result.reason.startsWith('http_')
+        ? { ok: false, reason: 'unconfirmed' } : result);
     };
     // Общий срок на всю отправку: прокси, TLS и ответ вместе.
     const deadline = setTimeout(() => done({ ok: false, reason: 'timeout' }), timeoutMs);
@@ -183,6 +218,7 @@ export function sendTelegram(config, text, timeoutMs = 10000) {
       socket.on('error', (error) => done({ ok: false, reason: error.code || 'network' }));
       socket.once('close', () => done({ ok: false, reason: 'closed' }));
       socket.once('secureConnect', () => {
+        submitted = true;
         socket.write(
           `POST /bot${config.botToken}/sendMessage HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\n` +
             `Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
@@ -236,7 +272,7 @@ export function createApp(config, deps = {}) {
     deps.store ||
     (async (record) => {
       await mkdir(path.dirname(config.dataFile), { recursive: true, mode: 0o700 });
-      await appendFile(config.dataFile, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+      await appendFile(config.dataFile, `${JSON.stringify(record)}\n`, { mode: 0o600, flush: true });
     });
   const log = deps.log || ((...args) => console.log(new Date().toISOString(), ...args));
 
@@ -257,13 +293,44 @@ export function createApp(config, deps = {}) {
       try {
         const sent = await send(config, text);
         if (sent.ok) return;
-        log(`telegram failed (attempt ${attempt + 1}/${retryDelays.length})`, sent.reason);
+        if (sent.reason === 'unconfirmed') {
+          log('telegram delivery unknown: check the stored lead before retrying');
+          return;
+        }
+        log(`telegram failed (attempt ${attempt + 1}/${retryDelays.length})`);
         if (sent.reason === 'not_configured') return;
-      } catch (error) {
-        log(`telegram failed (attempt ${attempt + 1}/${retryDelays.length})`, error.message);
+      } catch {
+        log('telegram delivery unknown: check the stored lead before retrying');
+        return;
       }
     }
     log('telegram gave up: the lead is in the file only');
+  };
+
+  // Запись и сверку выполняем по очереди. Отправка уведомлений не задерживает очередь.
+  let tail = Promise.resolve();
+  let index;
+  const persist = async (record) => {
+    const id = record.requestId;
+    if (!id) {
+      await store(record);
+      return 'new';
+    }
+    index ??= deps.store ? new Map() : await loadRecent(config.dataFile, now() - RETRY_WINDOW);
+    const hash = fingerprint(record);
+    const previous = index.get(id);
+    if (previous && previous.time > now() - RETRY_WINDOW) return previous.hash === hash ? 'repeat' : 'conflict';
+    await store(record);
+    index.set(id, { time: Date.parse(record.receivedAt), hash });
+    return 'new';
+  };
+  const saveOnce = (record) => {
+    const result = tail.then(() => persist(record));
+    tail = result.then(() => {}, () => {
+      // Неизвестен исход записи. При следующей попытке перечитаем журнал.
+      if (!deps.store) index = undefined;
+    });
+    return result;
   };
 
   const handle = async (req, res) => {
@@ -275,7 +342,7 @@ export function createApp(config, deps = {}) {
     // Форма шлёт запрос со своего же адреса; чужие сайты и запросы без Origin не принимаем.
     const origin = req.headers.origin || '';
     if (!config.allowedOrigins.includes(origin)) return reply(res, 403, { ok: false, error: 'origin' });
-    if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+    if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') {
       return reply(res, 415, { ok: false, error: 'content_type' });
     }
 
@@ -308,9 +375,12 @@ export function createApp(config, deps = {}) {
     try {
       // Заявку с заполненной ловушкой сохраняем с пометкой, но не шлём: автозаполнение браузера
       // иногда заполняет скрытые поля, и настоящая заявка не должна пропасть бесследно.
-      await store({ receivedAt, ...lead, consent: true, ...(spam ? { spam: true } : {}) });
-    } catch (storeError) {
-      log('store failed', storeError.code || storeError.message);
+      const result = await saveOnce({ receivedAt, ...lead, consent: true, ...(spam ? { spam: true } : {}),
+        ...(input.requestId ? { requestId: input.requestId.toLowerCase() } : {}) });
+      if (result === 'conflict') return reply(res, 409, { ok: false, error: 'request_changed' });
+      if (result === 'repeat') return reply(res, 200, { ok: true, duplicate: true });
+    } catch {
+      log('store failed');
       return reply(res, 500, { ok: false, error: 'server' });
     }
 
@@ -326,13 +396,17 @@ export function createApp(config, deps = {}) {
 
   const app = (req, res) => {
     handle(req, res).catch((error) => {
-      log('handler failed', error.message);
+      log('handler failed');
       reply(res, 500, { ok: false, error: 'server' });
     });
   };
   app.pruneRateLimits = () => {
     allow.prune();
     allowGlobal.prune();
+    if (index) {
+      const since = now() - RETRY_WINDOW;
+      for (const [id, entry] of index) if (entry.time <= since) index.delete(id);
+    }
   };
   return app;
 }
